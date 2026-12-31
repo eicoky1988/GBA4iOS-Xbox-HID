@@ -1,5 +1,7 @@
 # GBA4iOS Xbox HID · 01 版
 
+简体中文 · [English](README.en.md) · [☕ 赞赏](SUPPORT.md)
+
 用 Xbox Wireless Controller 通过蓝牙连接 iPad 3（New iPad），即可在 GBA4iOS 中玩 GBA 游戏。按手柄中央的分享键可打开模拟器暂停菜单。游戏画面不显示手柄状态文字。
 
 ## 兼容性与准备
@@ -48,3 +50,11 @@ LT 和 RT 需扣过一半行程。没有分享键的手柄可使用屏幕上的 
 ## 卸载
 
 关闭 GBA4iOS，在 Cydia「已安装」中找到 **GBA4iOS Xbox HID**，选择「更改 → 卸载」并确认。重新打开模拟器即可。
+
+## ☕ 请我喝杯咖啡
+
+我想让抽屉里的老 iPad 再派上用场，最后把它变成了一台能用 Xbox 手柄玩的复古游戏机。
+
+如果你的 iPad 也因此重新开机了，欢迎用微信扫一扫下方的赞赏码，请我喝杯咖啡。项目免费，赞赏随意。给仓库点一颗 Star 也是对我的支持。
+
+<a href="assets/wechat.png"><img src="assets/wechat.png" width="360" alt="朱工不加班 · 微信赞赏码 / WeChat tip QR code"></a>
