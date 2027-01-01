@@ -21,6 +21,7 @@ typedef int (*XHDeviceOpen)(void *, uint32_t);
 typedef void (*XHDeviceSchedule)(void *, CFRunLoopRef, CFStringRef);
 typedef void (*XHRegisterReport)(void *, uint8_t *, long, void *, void *);
 typedef CFTypeRef (*XHGetProperty)(void *, CFStringRef);
+typedef int (*XHDeviceSetReport)(void *, IOHIDReportType, CFIndex, const uint8_t *, CFIndex);
 
 enum {
     GBAButtonUp = 33,
@@ -46,6 +47,7 @@ static XHDeviceOpen gDeviceOpen;
 static XHDeviceSchedule gDeviceSchedule;
 static XHRegisterReport gRegisterReport;
 static XHGetProperty gGetProperty;
+static XHDeviceSetReport gSetReport;
 
 static void *gManager;
 static void *gDevice;
@@ -54,8 +56,100 @@ static uint64_t gButtons;
 static uint64_t gLastShownButtons;
 static BOOL gLastShownShare;
 static BOOL gLastShare;
+static BOOL gLastX;
+static BOOL gLastCombo;
 static BOOL gStarted;
 static void (*gOriginalUpdate)(id, SEL);
+
+static void XHLog(NSString *text);
+
+// Rumble: the report ID and length were verified on the user's controller
+// (045E:0B13) by scanning candidate formats on iOS 8.4.1.
+static const CFIndex kRumbleReportID = 3;
+static const CFIndex kRumbleReportLength = 9;
+static BOOL gRumbleEnabled = YES;
+static NSTimeInterval gLastRumbleTime = 0;
+static const NSTimeInterval kRumbleMinInterval = 0.06;
+static NSUInteger gRumbleLevel = 1;   // 0 = off, 1..3 = strength
+static const uint8_t kRumbleStrength[4] = { 0x00, 0x40, 0x80, 0xFF };
+
+static void XHRumble(uint8_t low, uint8_t high, NSTimeInterval duration);
+
+// Feedback patterns use rumble itself, so no on-screen overlay is needed.
+static void XHRumblePattern(NSArray *pulses) {
+    NSTimeInterval delay = 0;
+    for (NSArray *pulse in pulses) {
+        uint8_t strength = (uint8_t)[pulse[0] unsignedIntValue];
+        NSTimeInterval duration = [pulse[1] doubleValue];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            XHRumble(strength, strength, duration);
+        });
+        delay += duration + 0.09;
+    }
+}
+
+static void XHRumble(uint8_t low, uint8_t high, NSTimeInterval duration) {
+    if (!gDevice || !gSetReport) return;
+    if (!gRumbleEnabled && low > 0) return;   // feedback pulses still work when off
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - gLastRumbleTime < kRumbleMinInterval) return;
+    gLastRumbleTime = now;
+
+    uint8_t packet[9] = { 0x03, 0x0F, 0x00, 0x00, low, high, 0xFF, 0x00, 0xEB };
+    IOReturn result = gSetReport(gDevice, 1 /* kIOHIDReportTypeOutput */,
+                                 kRumbleReportID, packet, kRumbleReportLength);
+    XHLog([NSString stringWithFormat:@"rumble low=%u high=%u ret=0x%08X", low, high, result]);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!gDevice) return;
+        uint8_t stop[9] = { 0x03, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        gSetReport(gDevice, 1, kRumbleReportID, stop, kRumbleReportLength);
+    });
+}
+
+// Rumble on a game button press, scaled by the user's selected level.
+static void XHRumbleForButton(NSUInteger button) {
+    if (gRumbleLevel == 0) return;
+    uint8_t strength = kRumbleStrength[gRumbleLevel];
+    switch (button) {
+        case GBAButtonB:
+            // B is the attack button in this setup, so it gets the hit pulse.
+            XHRumble(strength, strength, 0.06);
+            break;
+        case GBAButtonL:
+        case GBAButtonR:
+            XHRumble(strength, strength, 0.12);
+            break;
+        default:
+            break;
+    }
+}
+
+// X cycles strength, Y held for a second toggles rumble. Both give feedback
+// through rumble patterns instead of drawing anything on screen.
+static void XHToggleRumble(void) {
+    gRumbleEnabled = !gRumbleEnabled;
+    XHLog([NSString stringWithFormat:@"rumble %@", gRumbleEnabled ? @"on" : @"off"]);
+    if (gRumbleEnabled) {
+        XHRumblePattern(@[@[@0xFF, @0.30]]);
+    } else {
+        XHRumblePattern(@[@[@0xFF, @0.08], @[@0xFF, @0.08]]);
+    }
+}
+
+static void XHCycleLevel(void) {
+    gRumbleLevel = (gRumbleLevel + 1) % 4;
+    XHLog([NSString stringWithFormat:@"level %lu", (unsigned long)gRumbleLevel]);
+    if (gRumbleLevel == 0) {
+        XHRumblePattern(@[@[@0xFF, @0.06], @[@0xFF, @0.06], @[@0xFF, @0.06]]);
+    } else {
+        NSMutableArray *pulses = [NSMutableArray array];
+        for (NSUInteger i = 0; i < gRumbleLevel; i++) [pulses addObject:@[@0xFF, @0.08]];
+        XHRumblePattern(pulses);
+    }
+}
 
 static void XHLog(NSString *text) {
     NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], text];
@@ -82,6 +176,8 @@ static int XHIntProperty(void *device, CFStringRef key) {
 }
 
 static void XHUpdateGameInput(void);
+static void XHCycleLevel(void);
+static void XHToggleRumble(void);
 static void XHOpenEmulatorMenu(void);
 
 static void XHInputReport(void *context, IOReturn result, void *sender,
@@ -95,8 +191,7 @@ static void XHInputReport(void *context, IOReturn result, void *sender,
 
     if (b14 & 0x01) buttons |= 1ULL << GBAButtonA;
     if (b14 & 0x02) buttons |= 1ULL << GBAButtonB;
-    if (b14 & 0x08) buttons |= 1ULL << GBAButtonL;      // X
-    if (b14 & 0x10) buttons |= 1ULL << GBAButtonR;      // Y
+    // X and Y drive rumble settings instead of L/R. LB/RB/LT/RT still give L and R.
     if (b14 & 0x40) buttons |= 1ULL << GBAButtonL;      // LB
     if (b14 & 0x80) buttons |= 1ULL << GBAButtonR;      // RB
     if (b15 & 0x04) buttons |= 1ULL << GBAButtonSelect; // View
@@ -122,7 +217,20 @@ static void XHInputReport(void *context, IOReturn result, void *sender,
     if (lt > 512) buttons |= 1ULL << GBAButtonL;
     if (rt > 512) buttons |= 1ULL << GBAButtonR;
 
+    // X cycles strength. Start+Y toggles rumble. While Y is held, Start is
+    // withheld from the game so the combo does not also pause it.
+    BOOL xDown = (b14 & 0x08) != 0;
+    BOOL yDown = (b14 & 0x10) != 0;
+    BOOL startDown = (b15 & 0x08) != 0 || (b15 & 0x10) != 0;
+    if (yDown) buttons &= ~(1ULL << GBAButtonStart);
+
     gButtons = buttons;
+
+    if (xDown && !gLastX) XHCycleLevel();
+    BOOL combo = yDown && startDown;
+    if (combo && !gLastCombo) XHToggleRumble();
+    gLastCombo = combo;
+    gLastX = xDown;
 
     BOOL share = (reportLength >= 17) && (report[16] & 0x01);
     if (share && !gLastShare) {
@@ -237,10 +345,11 @@ static void XHStart(void) {
     gDeviceSchedule = (XHDeviceSchedule)dlsym(iokit, "IOHIDDeviceScheduleWithRunLoop");
     gRegisterReport = (XHRegisterReport)dlsym(iokit, "IOHIDDeviceRegisterInputReportCallback");
     gGetProperty = (XHGetProperty)dlsym(iokit, "IOHIDDeviceGetProperty");
+    gSetReport = (XHDeviceSetReport)dlsym(iokit, "IOHIDDeviceSetReport");
 
     if (!gCreateManager || !gSetMatching || !gRegisterMatching || !gRegisterRemoval || !gSchedule ||
         !gOpen || !gCopyDevices || !gDeviceOpen || !gDeviceSchedule ||
-        !gRegisterReport || !gGetProperty) {
+        !gRegisterReport || !gGetProperty || !gSetReport) {
         XHSetStatus(@"Xbox HID: symbols missing");
         return;
     }
@@ -302,6 +411,11 @@ static void XHUpdateGameInput(void) {
         if (released & (1ULL << button)) [releaseSet addObject:@(button)];
     }
 
+    // Rumble feedback on every newly pressed action button.
+    for (int button = 0; button < 64; button++) {
+        if (pressed & (1ULL << button)) XHRumbleForButton((NSUInteger)button);
+    }
+
     Class coreClass = objc_getClass("GBAEmulatorCore");
     if (!coreClass) return;
     id core = ((id (*)(id, SEL))objc_msgSend)(coreClass, @selector(sharedCore));
@@ -346,6 +460,11 @@ __attribute__((constructor))
 static void XHInitialize(void) {
     @autoreleasepool {
         XHLog(@"dylib loaded");
+        // Drop a file at this path with Filza to turn rumble off without
+        // uninstalling the tweak. Absent file means rumble is enabled.
+        gRumbleEnabled = ![[NSFileManager defaultManager]
+            fileExistsAtPath:@"/var/mobile/Documents/XboxRumble.off"];
+        XHLog([NSString stringWithFormat:@"rumble %@", gRumbleEnabled ? @"on" : @"off"]);
         [[NSString stringWithFormat:@"%@\n", [NSDate date]] writeToFile:@"/var/mobile/Documents/GBAXboxHID.loaded" atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 
         NSString *bundle = [[NSBundle mainBundle] bundleIdentifier];

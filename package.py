@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 STAGE = ROOT / "build" / "deb"
-OUT = ROOT / "GBAXboxHID_01-1_iphoneos-arm.deb"
+OUT = ROOT / "GBAXboxHID_02-3_iphoneos-arm.deb"
 DYLIB = ROOT / "build" / "GBAXboxHID.dylib"
 
 def run(*args):
